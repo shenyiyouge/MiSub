@@ -119,12 +119,56 @@ describe('Clash group icons', () => {
     const output = render(ini);
     const groups = groupMap(output);
 
-    it('outputs the seven groups without emoji and keeps icons resolved by legacy names', () => {
+    it('outputs the six groups without emoji (DNS exit hidden when 节点选择 exists) and keeps icons resolved by legacy names', () => {
         for (const [oldName, newName] of Object.entries(RENAMES)) {
+            if (oldName === '🌐 DNS 出口') continue;
             expect(groups[oldName], `legacy name still present: ${oldName}`).toBeUndefined();
             expect(groups[newName], `missing renamed group: ${newName}`).toBeDefined();
             expect(groups[newName].icon).toBe(base + ICONS[oldName]);
         }
+        expect(groups['DNS 出口'], 'DNS exit group must be hidden').toBeUndefined();
+        expect(groups['🌐 DNS 出口']).toBeUndefined();
+        // 六个标准组 + 保留原名的 🎬 流媒体 = 7 组
+        expect(Object.keys(groups)).toHaveLength(7);
+    });
+
+    it('does not strip the globe prefix when the result would collide with an existing node', () => {
+        const dupNodes = [
+            'ss://YWVzLTI1Ni1nY206cGFzc0Axa2V5QDEyMzpzc3I6MTIz@x.example.com:443#dup',
+            'ss://YWVzLTI1Ni1nY206cGFzc0Axa2V5QDEyMzpzc3I6MTIz@y.example.com:443#🌍 dup',
+        ].join('\n');
+        const out = render(ini, { nodeList: dupNodes, addFlagEmoji: false });
+        expect(out.proxies.map((p) => p.name)).toEqual(['dup', '🌍 dup']);
+        // 引用同步保持原名，不产生悬空
+        expect(groupMap(out)['指定节点'].proxies).toEqual(['dup', '🌍 dup']);
+    });
+
+    it('does not strip the globe prefix when the result would collide with a group name', () => {
+        const gNodes = [
+            'ss://YWVzLTI1Ni1nY206cGFzc0Axa2V5QDEyMzpzc3I6MTIz@x.example.com:443#🌍 指定节点',
+        ].join('\n');
+        const out = render(ini, { nodeList: gNodes, addFlagEmoji: false });
+        const g = groupMap(out);
+        // 去前缀结果「指定节点」与新组名冲突：节点保持原名，组照常改名
+        expect(out.proxies.map((p) => p.name)).toEqual(['🌍 指定节点']);
+        expect(g['指定节点'].proxies).toEqual(['🌍 指定节点']);
+        expect(g['🌍 指定节点']).toBeUndefined();
+    });
+
+    it('keeps the DNS exit group when no 节点选择 group exists', () => {
+        const iniNoSelect = [
+            '[custom]',
+            'custom_proxy_group=🌐 国外服务`select`[]DIRECT',
+            'custom_proxy_group=🌐 DNS 出口`url-test`.*`http://www.gstatic.com/generate_204`300',
+            '[Rule]',
+            'DOMAIN-SUFFIX,google.com,🌐 国外服务',
+            'MATCH,🌐 国外服务',
+        ].join('\n');
+        const out = render(iniNoSelect);
+        const g = groupMap(out);
+        expect(g['DNS 出口'], 'DNS exit group must stay when 节点选择 is absent').toBeDefined();
+        expect(g['🌐 DNS 出口']).toBeUndefined();
+        expect([...new Set(dnsRefs(out.dns))]).toEqual(['DNS 出口']);
     });
 
     it('rewrites member references together with group names', () => {
@@ -141,7 +185,8 @@ describe('Clash group icons', () => {
             type: 'select',
             proxies: ['节点选择', 'DIRECT'],
         });
-        expect(output.proxies.map((p) => p.name)).toEqual(['🌍 node-1', '🇭🇰 node-2']);
+        // 节点🌍前缀已去除（管线注入的地球前缀），用户自带 flag 保留
+        expect(output.proxies.map((p) => p.name)).toEqual(['node-1', '🇭🇰 node-2']);
     });
 
     it('rewrites rule targets but keeps match values and custom groups intact', () => {
@@ -157,15 +202,16 @@ describe('Clash group icons', () => {
         }
     });
 
-    it('rewrites DNS exit references', () => {
+    it('rewrites DNS exit references to the shared 节点选择 group', () => {
         const refs = dnsRefs(output.dns);
         expect(refs.length).toBeGreaterThan(0);
-        expect([...new Set(refs)]).toEqual(['DNS 出口']);
+        expect([...new Set(refs)]).toEqual(['节点选择']);
         expect(output.dns.nameserver).toEqual([
-            'https://8.8.8.8/dns-query#DNS 出口',
-            'https://1.1.1.1/dns-query#DNS 出口',
+            'https://8.8.8.8/dns-query#节点选择',
+            'https://1.1.1.1/dns-query#节点选择',
         ]);
-        expect(groups['DNS 出口']).toBeDefined();
+        // 节点选择存在：DNS 出口独立组被隐藏，复用节点选择
+        expect(groups['DNS 出口'], 'DNS exit group must be hidden').toBeUndefined();
     });
 
     it('rewrites DNS exit references inside an explicit DNS override', () => {
@@ -179,12 +225,12 @@ describe('Clash group icons', () => {
                 '  "+.google.com": https://1.1.1.1/dns-query#🌐 DNS 出口',
             ].join('\n'),
         });
-        expect(explicit.dns.nameserver).toEqual(['https://8.8.8.8/dns-query#DNS 出口']);
+        expect(explicit.dns.nameserver).toEqual(['https://8.8.8.8/dns-query#节点选择']);
         expect(explicit.dns['nameserver-policy']['+.google.com']).toBe(
-            'https://1.1.1.1/dns-query#DNS 出口'
+            'https://1.1.1.1/dns-query#节点选择'
         );
         expect(explicit.dns['nameserver-policy']['geosite:cn']).toEqual(['223.5.5.5']);
-        expect([...new Set(dnsRefs(explicit.dns))]).toEqual(['DNS 出口']);
+        expect([...new Set(dnsRefs(explicit.dns))]).toEqual(['节点选择']);
     });
 
     it('has no dangling references', () => {
@@ -236,14 +282,6 @@ describe('Clash group icons', () => {
                 icon: base + 'ChatGPT.png',
             },
             {
-                name: '🌐 DNS 出口',
-                type: 'url-test',
-                proxies: autoProxies,
-                filter: '.*',
-                icon: base + 'World_Map.png',
-                ...URL_TEST,
-            },
-            {
                 name: '♻️ 自动选择',
                 type: 'url-test',
                 proxies: autoProxies,
@@ -267,9 +305,10 @@ describe('Clash group icons', () => {
             'RULE-SET,netflix_1,🎬 流媒体',
             'MATCH,🚀 节点选择',
         ];
+        // 节点选择存在时 DNS 出口独立组被隐藏：DNS 引用改指 🚀 节点选择
         const expectedForeign = [
-            'https://8.8.8.8/dns-query#🌐 DNS 出口',
-            'https://1.1.1.1/dns-query#🌐 DNS 出口',
+            'https://8.8.8.8/dns-query#🚀 节点选择',
+            'https://1.1.1.1/dns-query#🚀 节点选择',
         ];
 
         expect(legacy['proxy-groups']).toEqual(expectedGroups);
@@ -301,9 +340,10 @@ describe('Clash group icons', () => {
             ].join('\n'),
         };
         const legacy = toLegacy(render(ini, override));
-        expect(legacy.dns.nameserver).toEqual(['https://8.8.8.8/dns-query#🌐 DNS 出口']);
+        // 节点选择存在：显式 override 中的 DNS 出口引用同样改指 🚀 节点选择
+        expect(legacy.dns.nameserver).toEqual(['https://8.8.8.8/dns-query#🚀 节点选择']);
         expect(legacy.dns['nameserver-policy']['+.google.com']).toBe(
-            'https://1.1.1.1/dns-query#🌐 DNS 出口'
+            'https://1.1.1.1/dns-query#🚀 节点选择'
         );
         expect(legacy.dns['nameserver-policy']['geosite:cn']).toEqual(['223.5.5.5']);
     });
@@ -363,14 +403,15 @@ describe('Clash group rename keeps node references that collide with legacy grou
         expect(output.rules).toEqual(['DOMAIN-SUFFIX,google.com,🔵 Google', 'MATCH,节点选择']);
         // 其余实际存在的组照常重命名
         expect(groups['节点选择'].icon).toBe(base + 'Proxy.png');
-        expect(groups['DNS 出口']).toBeDefined();
+        // 节点选择存在：注入的 DNS 出口组被隐藏，DNS 引用改指节点选择
+        expect(groups['DNS 出口']).toBeUndefined();
     });
 
     it('keeps DNS targets that point at a node named like a missing legacy group', () => {
         const output = renderPlain(iniNoGoogleGroup, explicitDns);
         expect(output.dns.nameserver).toEqual([
             'https://8.8.8.8/dns-query#🔵 Google',
-            'https://1.1.1.1/dns-query#DNS 出口',
+            'https://1.1.1.1/dns-query#节点选择',
         ]);
         expect(output.dns.nameserver.some((s) => s.endsWith('#Google'))).toBe(false);
     });

@@ -50,7 +50,7 @@ const userCustomDnsYaml = [
 ].join('\n');
 
 describe('Custom template isolation & Custom DNS override', () => {
-    it('does not inject AI groups or AI domain rules in custom template mode, but keeps default DNS proxy group when no custom DNS is configured', () => {
+    it('does not inject AI groups or AI domain rules in custom template mode; hides DNS exit group and reuses 节点选择 when no custom DNS is configured', () => {
         const output = renderClashFromIniTemplate(customIniTemplate, {
             nodeList: sampleNodeList,
             ruleLevel: 'none',
@@ -64,8 +64,14 @@ describe('Custom template isolation & Custom DNS override', () => {
         );
         expect(aiGroups).toEqual([]);
 
-        // 模板渲染输出使用无 emoji 名称，DNS 引用保持一致。
-        expect(groupNames).toContain('DNS 出口');
+        // 模板含节点选择组：DNS 出口独立组被隐藏，DNS 引用复用节点选择（无 emoji 输出名）
+        expect(groupNames).toContain('节点选择');
+        expect(groupNames).not.toContain('DNS 出口');
+        expect(groupNames).not.toContain(DNS_PROXY_GROUP);
+        expect(parsed.dns.nameserver).toEqual([
+            'https://8.8.8.8/dns-query#节点选择',
+            'https://1.1.1.1/dns-query#节点选择',
+        ]);
 
         const rules = parsed.rules || [];
         const hasAiRule = rules.some(
