@@ -64,8 +64,8 @@ describe('Custom template isolation & Custom DNS override', () => {
         );
         expect(aiGroups).toEqual([]);
 
-        // 未配置自定义 DNS，采用作者默认 Safe DNS 时，保留 DNS 出口策略组以供 nameserver 引用
-        expect(groupNames).toContain(DNS_PROXY_GROUP);
+        // 模板渲染输出使用无 emoji 名称，DNS 引用保持一致。
+        expect(groupNames).toContain('DNS 出口');
 
         const rules = parsed.rules || [];
         const hasAiRule = rules.some(

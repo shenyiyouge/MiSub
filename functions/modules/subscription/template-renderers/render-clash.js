@@ -190,6 +190,56 @@ const GROUP_ICONS = {
     '🌐 DNS 出口': 'World_Map.png',
 };
 
+// 上述七组输出时去掉名称中的 emoji（图标仍按旧名解析）。
+// 仅做精确整名映射：不全局删除 emoji，不改节点名，不改其他自定义组。
+const GROUP_NAME_RENAMES = Object.freeze({
+    '🚀 节点选择': '节点选择',
+    '🌐 国外服务': '国外服务',
+    '🔵 Google': 'Google',
+    '🟢 ChatGPT': 'ChatGPT',
+    '♻️ 自动选择': '自动选择',
+    '🎯 指定节点': '指定节点',
+    '🌐 DNS 出口': 'DNS 出口',
+});
+
+function buildEffectiveGroupRenames(outputGroups, proxies) {
+    // 仅当旧名组确实出现在本轮输出、且新名不与节点名或其他组名冲突时才生效；
+    // 同名节点（无对应组）的引用保持原样，避免悬空。
+    const present = new Set(outputGroups.map((group) => String(group.name || '')));
+    const taken = new Set([
+        ...(Array.isArray(proxies) ? proxies : []).map((proxy) => String(proxy?.name ?? '')),
+        ...[...present].filter((name) => !Object.hasOwn(GROUP_NAME_RENAMES, name)),
+    ]);
+    const renames = new Map();
+    for (const [oldName, newName] of Object.entries(GROUP_NAME_RENAMES)) {
+        if (!present.has(oldName) || taken.has(newName)) continue;
+        renames.set(oldName, newName);
+        taken.add(newName);
+    }
+    return renames;
+}
+
+function renameGroupName(name, renames) {
+    const key = String(name || '');
+    return renames.has(key) ? renames.get(key) : key;
+}
+
+// DNS 上游形如 https://8.8.8.8/dns-query#🌐 DNS 出口：仅重写 # 后精确匹配的策略组名
+function renameDnsProxyRef(value, renames) {
+    if (typeof value === 'string') {
+        const index = value.lastIndexOf('#');
+        if (index < 0) return value;
+        return value.slice(0, index + 1) + renameGroupName(value.slice(index + 1), renames);
+    }
+    if (Array.isArray(value)) return value.map((item) => renameDnsProxyRef(item, renames));
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(
+            Object.entries(value).map(([key, item]) => [key, renameDnsProxyRef(item, renames)])
+        );
+    }
+    return value;
+}
+
 function resolveGroupIcon(name) {
     const base = 'https://fastly.jsdelivr.net/gh/Koolson/Qure/IconSet/Color/';
     const key = String(name || '');
@@ -249,6 +299,14 @@ export function renderClashFromTemplateModel(model, options = {}) {
         };
     });
 
+    // 本轮实际输出的策略组（空组不输出），据此生成本轮有效的重命名映射
+    const outputGroups = normalizedModel.groups.filter(
+        (group) =>
+            (Array.isArray(group.members) && group.members.length > 0) ||
+            (Array.isArray(group.filters) && group.filters.length > 0)
+    );
+    const groupRenames = buildEffectiveGroupRenames(outputGroups, normalizedModel.proxies);
+
     const config = {
         'mixed-port': 7890,
         'allow-lan': false,
@@ -261,38 +319,40 @@ export function renderClashFromTemplateModel(model, options = {}) {
         'geox-url': { ...GEOX_URLS },
         // 域名嗅探：还原硬编码 IP 直连流量的真实域名，命中模板中的域名分流规则
         sniffer: { ...DEFAULT_SNIFFER_CONFIG },
-        dns: resolveSafeDnsConfig(normalizedModel.settings?.customDnsOverride, {
-            mode: normalizedModel.settings?.dnsMode,
-            proxyGroup: DNS_PROXY_GROUP,
-        }),
-        proxies: normalizedModel.proxies,
-        'proxy-groups': normalizedModel.groups
-            .filter(
-                (group) =>
-                    (Array.isArray(group.members) && group.members.length > 0) ||
-                    (Array.isArray(group.filters) && group.filters.length > 0)
-            )
-            .map((group) => {
-                return {
-                    name: group.name,
-                    type: mapGroupType(group.type),
-                    proxies: filterAutoSelectMembers(group),
-                    filter:
-                        Array.isArray(group.filters) && group.filters.length > 0
-                            ? group.filters.join('|')
-                            : undefined,
-                    icon: resolveGroupIcon(group.name),
-                    ...group.options,
-                };
+        dns: renameDnsProxyRef(
+            resolveSafeDnsConfig(normalizedModel.settings?.customDnsOverride, {
+                mode: normalizedModel.settings?.dnsMode,
+                proxyGroup: DNS_PROXY_GROUP,
             }),
+            groupRenames
+        ),
+        proxies: normalizedModel.proxies,
+        'proxy-groups': outputGroups.map((group) => {
+            return {
+                // 图标按旧名（带 emoji）解析，输出名称与成员引用统一映射为无 emoji 新名
+                name: renameGroupName(group.name, groupRenames),
+                type: mapGroupType(group.type),
+                proxies: filterAutoSelectMembers(group).map((member) =>
+                    renameGroupName(member, groupRenames)
+                ),
+                filter:
+                    Array.isArray(group.filters) && group.filters.length > 0
+                        ? group.filters.join('|')
+                        : undefined,
+                icon: resolveGroupIcon(group.name),
+                ...group.options,
+            };
+        }),
         'rule-providers': Object.keys(ruleProviders).length > 0 ? ruleProviders : undefined,
         rules: normalizedModel.rules
             .map((rule) => {
+                // 仅映射规则的目标策略，不触碰规则匹配值
+                const renamedRule = { ...rule, policy: renameGroupName(rule.policy, groupRenames) };
                 if (String(rule.type || '').toUpperCase() !== 'RULE-SET' || !rule.value) {
-                    return mapRule(rule, ruleProviderMap);
+                    return mapRule(renamedRule, ruleProviderMap);
                 }
                 return mapRule(
-                    { ...rule, value: toClashRuleProviderUrl(rule.value) },
+                    { ...renamedRule, value: toClashRuleProviderUrl(rule.value) },
                     ruleProviderMap
                 );
             })
