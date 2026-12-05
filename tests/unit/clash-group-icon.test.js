@@ -15,7 +15,7 @@ const RENAMES = {
 const ICONS = {
     '🚀 节点选择': 'Proxy.png',
     '🌐 国外服务': 'Final.png',
-    '🔵 Google': 'Google.png',
+    '🔵 Google': 'Google_Search.png',
     '🟢 ChatGPT': 'ChatGPT.png',
     '♻️ 自动选择': 'Auto.png',
     '🎯 指定节点': 'Static.png',
@@ -227,7 +227,7 @@ describe('Clash group icons', () => {
                 name: '🔵 Google',
                 type: 'select',
                 proxies: ['🚀 节点选择', 'DIRECT'],
-                icon: base + 'Google.png',
+                icon: base + 'Google_Search.png',
             },
             {
                 name: '🟢 ChatGPT',
@@ -411,7 +411,7 @@ describe('Clash group rename keeps node references that collide with legacy grou
         // 新名 Google 被节点占用：组保持旧名，成员/rules 引用同步保持旧名
         expect(output.proxies.map((p) => p.name)).toEqual(['Google']);
         expect(groups['🔵 Google']?.proxies).toEqual(['Google']);
-        expect(groups['🔵 Google']?.icon).toBe(base + 'Google.png');
+        expect(groups['🔵 Google']?.icon).toBe(base + 'Google_Search.png');
         expect(groups['节点选择'].proxies).toEqual(['🔵 Google', 'DIRECT']);
         expect(output.rules).toEqual(['DOMAIN-SUFFIX,google.com,🔵 Google', 'MATCH,节点选择']);
     });

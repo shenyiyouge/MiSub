@@ -183,7 +183,7 @@ function mapRule(rule, ruleProviderMap) {
 const GROUP_ICONS = {
     '🚀 节点选择': 'Proxy.png',
     '🌐 国外服务': 'Final.png',
-    '🔵 Google': 'Google.png',
+    '🔵 Google': 'Google_Search.png',
     '🟢 ChatGPT': 'ChatGPT.png',
     '♻️ 自动选择': 'Auto.png',
     '🎯 指定节点': 'Static.png',
