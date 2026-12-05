@@ -178,6 +178,24 @@ function mapRule(rule, ruleProviderMap) {
     return `${type},${rule.value},${rule.policy}`;
 }
 
+// 策略组图标（Koolson/Qure 图库，经 fastly.jsdelivr.net 镜像）
+// 仅为现有七个策略组配置默认图标，不改变其他自定义组。
+const GROUP_ICONS = {
+    '🚀 节点选择': 'Proxy.png',
+    '🌐 国外服务': 'Final.png',
+    '🔵 Google': 'Google.png',
+    '🟢 ChatGPT': 'ChatGPT.png',
+    '♻️ 自动选择': 'Auto.png',
+    '🎯 指定节点': 'Static.png',
+    '🌐 DNS 出口': 'World_Map.png',
+};
+
+function resolveGroupIcon(name) {
+    const base = 'https://fastly.jsdelivr.net/gh/Koolson/Qure/IconSet/Color/';
+    const key = String(name || '');
+    return Object.hasOwn(GROUP_ICONS, key) ? base + GROUP_ICONS[key] : undefined;
+}
+
 export function renderClashFromTemplateModel(model, options = {}) {
     const { isChinaClient = false } = options;
     const normalizedModel = normalizeUnifiedTemplateModel(model);
@@ -263,6 +281,7 @@ export function renderClashFromTemplateModel(model, options = {}) {
                         Array.isArray(group.filters) && group.filters.length > 0
                             ? group.filters.join('|')
                             : undefined,
+                    icon: resolveGroupIcon(group.name),
                     ...group.options,
                 };
             }),
