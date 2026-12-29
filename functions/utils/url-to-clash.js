@@ -148,6 +148,10 @@ function parseVlessUrl(url) {
             uuid,
         };
 
+        if (params.has('encryption')) {
+            proxy.encryption = params.get('encryption');
+        }
+
         // 网络类型
         const network = params.get('type') || 'tcp';
         if (network !== 'tcp') {
@@ -163,6 +167,22 @@ function parseVlessUrl(url) {
             }
             if (Object.keys(wsOpts).length > 0) {
                 proxy['ws-opts'] = wsOpts;
+            }
+        }
+
+        // H2 (HTTP/2) 配置：path / host 与 ws 同名参数，格式与 vmess 解析保持一致
+        if (network === 'h2') {
+            const h2Opts = {};
+            if (params.get('path')) h2Opts.path = params.get('path');
+            if (params.get('host')) {
+                h2Opts.host = params
+                    .get('host')
+                    .split(',')
+                    .map((host) => host.trim())
+                    .filter(Boolean);
+            }
+            if (Object.keys(h2Opts).length > 0) {
+                proxy['h2-opts'] = h2Opts;
             }
         }
 
@@ -294,6 +314,12 @@ function parseVlessUrl(url) {
         if (params.get('flow')) {
             proxy.flow = params.get('flow');
         }
+        
+        // VLESS Encryption（mlkem768x25519plus）
+        const encryption = params.get('encryption');
+        if (encryption && encryption !== 'none') {
+            proxy.encryption = encryption;
+        }
 
         // ALPN
         if (params.get('alpn')) {
@@ -374,6 +400,22 @@ function parseTrojanUrl(url) {
             }
             if (Object.keys(wsOpts).length > 0) {
                 proxy['ws-opts'] = wsOpts;
+            }
+        }
+
+        // H2 (HTTP/2) 配置：path / host 与 ws 同名参数，格式与 vmess 解析保持一致
+        if (network === 'h2') {
+            const h2Opts = {};
+            if (params.get('path')) h2Opts.path = params.get('path');
+            if (params.get('host')) {
+                h2Opts.host = params
+                    .get('host')
+                    .split(',')
+                    .map((host) => host.trim())
+                    .filter(Boolean);
+            }
+            if (Object.keys(h2Opts).length > 0) {
+                proxy['h2-opts'] = h2Opts;
             }
         }
 
@@ -571,7 +613,7 @@ function parseSsPlugin(pluginStr) {
     if (!pluginStr) return null;
     // 插件参数内部通常用分号分隔
     const parts = pluginStr.split(';');
-    const name = parts[0];
+    const name = parts[0] === 'obfs-local' ? 'obfs' : parts[0];
     const opts = {};
     for (let i = 1; i < parts.length; i++) {
         const item = parts[i];
@@ -581,7 +623,9 @@ function parseSsPlugin(pluginStr) {
             // 布尔值标识位，例如 "tls"
             opts[item] = true;
         } else {
-            const key = item.substring(0, eqIndex);
+            let key = item.substring(0, eqIndex);
+            if (name === 'obfs' && key === 'obfs') key = 'mode';
+            if (name === 'obfs' && key === 'obfs-host') key = 'host';
             let val = item.substring(eqIndex + 1);
             // 处理 SIP002 转义：\= -> =, \; -> ;, \? -> ?
             val = val
@@ -698,23 +742,29 @@ function parseSsUrl(url) {
                 if (obfsMode) proxy['plugin-opts'].mode = obfsMode;
                 if (obfsHost) proxy['plugin-opts'].host = obfsHost;
 
-                // 协议兼容性映射 (TLS / Host)
+                // obfs 的 TLS 是混淆，不能生成普通 TLS 配置。
                 if (
-                    pluginDetails.opts.tls ||
-                    pluginDetails.opts.mode?.includes('tls') ||
-                    pluginDetails.opts.security === 'tls'
+                    pluginDetails.name !== 'obfs' &&
+                    (pluginDetails.opts.tls ||
+                        pluginDetails.opts.mode?.includes('tls') ||
+                        pluginDetails.opts.security === 'tls')
                 ) {
                     proxy.tls = true;
                 }
-                if (pluginDetails.opts.host) {
+                // v2ray-plugin 的 host 是 WebSocket Host，可映射为 SNI；
+                // obfs 的 obfs-host 只是混淆域名，与 TLS/SNI 无关，不能写进 sni。
+                if (pluginDetails.opts.host && pluginDetails.name !== 'obfs') {
                     proxy.sni = pluginDetails.opts.host;
                     proxy.servername = pluginDetails.opts.host;
                 }
             }
         }
 
-        // UDP
-        // proxy.udp = true;
+        const uot = params.get('uot');
+        if (uot === '1' || uot === 'true') {
+            proxy.udp = true;
+            proxy['udp-over-tcp'] = true;
+        }
 
         return proxy;
     } catch (e) {
@@ -1621,6 +1671,46 @@ export function urlsToClashProxies(urls, options = {}) {
         .filter(
             (proxy) => proxy !== null && (isVirtualInfoProxy(proxy) || !isLocalProxyEndpoint(proxy))
         );
+}
+
+/**
+ * 将 WireGuard 节点的本地地址收敛为 Clash/Mihomo 的字段形状。
+ *
+ * parseWireguardUrl 用数组保存 address 的多地址与 CIDR（供 sing-box 的 local_address
+ * 和 clash-to-url 往返使用），但 Clash/Mihomo 的 ip / ipv6 是字符串字段，输出配置前
+ * 需各取一个地址，否则内核校验报：
+ * `proxy N: 'ip' expected type 'string', got unconvertible type '[]interface {}'`
+ * @param {Object} proxy - Clash 代理对象
+ * @returns {Object} ip / ipv6 为字符串的代理对象；无需处理时原样返回
+ */
+export function normalizeWireGuardLocalAddresses(proxy) {
+    if (!proxy || typeof proxy !== 'object') return proxy;
+    if (String(proxy.type || '').toLowerCase() !== 'wireguard') return proxy;
+    if (!Array.isArray(proxy.ip) && !Array.isArray(proxy.ipv6)) return proxy;
+
+    const collect = (value) =>
+        (Array.isArray(value) ? value : value ? [value] : [])
+            .filter((item) => typeof item === 'string' || typeof item === 'number')
+            .map((item) => String(item).trim())
+            // 不带前缀时内核按 /32、/128 处理；纯地址形式在各 Clash 系客户端兼容性最好
+            .map((item) => item.replace(/\/\d+$/, ''))
+            .filter(Boolean);
+    const addresses = [...collect(proxy.ip), ...collect(proxy.ipv6)];
+
+    const normalized = { ...proxy };
+    const ipv4 = addresses.find((item) => !item.includes(':'));
+    const ipv6 = addresses.find((item) => item.includes(':'));
+    if (ipv4) {
+        normalized.ip = ipv4;
+    } else {
+        delete normalized.ip;
+    }
+    if (ipv6) {
+        normalized.ipv6 = ipv6;
+    } else {
+        delete normalized.ipv6;
+    }
+    return normalized;
 }
 
 /**

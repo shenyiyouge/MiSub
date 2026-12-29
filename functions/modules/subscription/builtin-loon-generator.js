@@ -12,6 +12,7 @@
 
 import { urlToClashProxy, urlsToClashProxies } from '../../utils/url-to-clash.js';
 import { getUniqueName } from './name-utils.js';
+import { getLoonVlessEncryptionParams } from './vless-encryption.js';
 import {
     POLICY_GROUPS,
     getBuiltinRules,
@@ -99,7 +100,7 @@ function clashProxyToLoonResult(proxy) {
         const plugin = proxy.plugin || '';
         const opts = proxy['plugin-opts'] || proxy.pluginOpts || {};
 
-        if (plugin === 'obfs-local' || proxy.obfs) {
+        if ((plugin === 'obfs-local' || plugin === 'obfs') && (opts.mode || proxy.obfs)) {
             parts.push(`obfs-name=${proxy.obfs || opts.mode}`);
             const host = proxy['obfs-host'] || opts.host;
             if (host) parts.push(`obfs-host=${loonQuote(host)}`);
@@ -139,6 +140,7 @@ function clashProxyToLoonResult(proxy) {
         if (proxy.flow) {
             parts.push(`flow=${loonQuote(proxy.flow)}`);
         }
+        parts.push(...getLoonVlessEncryptionParams(proxy.encryption));
 
         if (proxy.network) {
             parts.push(`transport=${proxy.network}`);
