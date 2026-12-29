@@ -17,7 +17,7 @@ import {
 } from '../config.js';
 import { createDisguiseResponse } from '../disguise-page.js';
 import {
-    generateCacheKey,
+    generateRequestVariantCacheKey,
     setCache,
     isSuspiciousNodeCountDrop,
     isLikelyPartialAggregateNodeList,
@@ -26,7 +26,12 @@ import { resolveRequestContext } from './request-context.js';
 import { resolvePublicProfile } from './profile-resolver.js';
 import { resolveNodeListWithCache } from './cache-manager.js';
 import { ProcessorService } from '../../services/processor-service.js';
-import { logAccessSuccess, shouldSkipLogging as shouldSkipAccessLog } from './access-logger.js';
+import {
+    logAccessError,
+    logAccessSuccess,
+    shouldSkipLogging as shouldSkipAccessLog,
+} from './access-logger.js';
+import { getClientMeta } from '../../utils/request-client-meta.js';
 import {
     isNodePersistenceEnabled,
     maybeContinueBackfill,
@@ -679,6 +684,7 @@ export async function handleMisubRequest(context) {
         return createDisguiseResponse(config.disguise, request.url);
     }
 
+    const clientMeta = getClientMeta(request);
     context.url = url; // [核心修复] 将 url 挂载到 context，确保后续服务能获取到 debug 参数
     const { token, profileIdentifier } = resolveRequestContext(url, config, allProfiles);
 
@@ -983,18 +989,17 @@ export async function handleMisubRequest(context) {
             resolvedGlobalLevel;
     }
 
-    // 按请求方地理位置决定规则源下载链路：国内走 gh-proxy 加速，国外直连 GitHub。
-    // Cloudflare 生产环境始终提供 request.cf.country；缺失（本地开发等）时按国内处理，
-    // gh-proxy 对国外请求同样可用，仅多一跳代理。
-    const clientCountryCode = String(
-        request.cf?.country || request.headers.get('CF-IPCountry') || ''
-    ).toUpperCase();
-    const isChinaClient = clientCountryCode ? clientCountryCode === 'CN' : true;
+    // 规则源下载链路固定走 gh-proxy 加速（对国内外请求均可用），
+    // 不再根据请求方出口 IP 变化，避免同一订阅链接在不同网络下生成不同规则地址。
+    const isChinaClient = true;
 
     // === 缓存机制：快速响应客户端请求 ===
-    const cacheKey = generateCacheKey(
+    // exclude / rename / emoji 等请求级参数会改变生成结果：带参数的请求使用独立的缓存键，
+    // 否则处理后的节点会被写进共享缓存，串到随后不带参数的请求上。
+    const cacheKey = generateRequestVariantCacheKey(
         profileIdentifier ? 'profile' : 'token',
-        profileIdentifier || token
+        profileIdentifier || token,
+        { include: urlInclude, exclude: urlExclude, rename: urlRename, emoji: urlEmoji }
     );
 
     // 检查是否强制刷新（通过 URL 参数）
@@ -1010,23 +1015,12 @@ export async function handleMisubRequest(context) {
         // 传递 context 对象以获取请求信息用于日志记录
         context.startTime = Date.now();
 
-        // Prepare log metadata to pass down
-        const clientIp =
-            request.headers.get('CF-Connecting-IP') ||
-            request.headers.get('X-Real-IP') ||
-            request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-            'N/A';
-        const country = request.headers.get('CF-IPCountry') || 'N/A';
+        // Prepare log metadata to pass down（统一使用 getClientMeta 采集）
         const domain = url.hostname;
 
         context.logMetadata = {
-            clientIp,
-            geoInfo: {
-                country,
-                city: request.cf?.city,
-                isp: request.cf?.asOrganization,
-                asn: request.cf?.asn,
-            },
+            clientIp: clientMeta.clientIp,
+            geoInfo: clientMeta.geoInfo,
             format: targetFormat,
             // [Fix] 日志归属用内部主键：换自定义 ID / 重置链接都不会让历史记录“换人”
             token: currentProfile ? currentProfile.id : token,
@@ -1207,21 +1201,45 @@ export async function handleMisubRequest(context) {
         });
     }
 
-    const { combinedNodeList, cacheHeaders } = await resolveNodeListWithCache({
-        storageAdapter,
-        cacheKey,
-        forceRefresh: forceRefresh || persistenceEnabled,
-        refreshNodes,
-        context,
-        targetMisubsCount: targetMisubs.length,
-        expectedNodeCount: expectedRemoteNodeCount,
-        // 让聚合缓存按「是否注入伪节点」区分，开关一变旧缓存立即失效。
-        cacheFlags: { trafficNodes: config.enableTrafficNode === true },
-    });
+    const domain = url.hostname;
+    let combinedNodeList;
+    let cacheHeaders;
+    try {
+        ({ combinedNodeList, cacheHeaders } = await resolveNodeListWithCache({
+            storageAdapter,
+            cacheKey,
+            forceRefresh: forceRefresh || persistenceEnabled,
+            refreshNodes,
+            context,
+            targetMisubsCount: targetMisubs.length,
+            expectedNodeCount: expectedRemoteNodeCount,
+            // 让聚合缓存按「是否注入伪节点」区分，开关一变旧缓存立即失效。
+            cacheFlags: { trafficNodes: config.enableTrafficNode === true },
+        }));
+    } catch (error) {
+        if (
+            !url.searchParams.has('callback_token') &&
+            !shouldSkipLogging &&
+            config.enableAccessLog
+        ) {
+            logAccessError({
+                context,
+                env,
+                request,
+                userAgentHeader,
+                targetFormat,
+                token,
+                profileIdentifier,
+                profileId: currentProfile?.id,
+                subName,
+                domain,
+                errorMessage: error?.message || String(error),
+            });
+        }
+        throw error;
+    }
 
     console.log(`[MiSub Nodes] Count/Length: ${combinedNodeList ? combinedNodeList.length : 0}`);
-
-    const domain = url.hostname;
     const mergedExpireTimestamp = mergeSubscriptionUserInfo(context, targetMisubs).expire;
     const expireTime = formatNotificationExpireTime(
         currentProfile?.expiresAt,
@@ -1238,6 +1256,46 @@ export async function handleMisubRequest(context) {
         ? 0
         : countSubscriptionNodes(combinedNodeList, prependedContentForSubconverter);
     const nodeCountText = `<b>节点数:</b> <code>${nodeCount}</code>`;
+
+    // [Outage Guard] 有订阅源却一个节点都没产出（上游全部失败、或返回的根本不是节点）时，
+    // 「200 + 空内容」会被订阅客户端当成一次成功更新，直接清空现有节点。
+    // 返回 503 让客户端保留上一次的结果。没有任何 HTTP 订阅源、或节点是被用户配置的
+    // 过滤规则排除掉的时候，输出为空是正常情况，不适用。
+    const generationStats = context.generationStats;
+    const isUpstreamOutage =
+        !combinedNodeList.trim() &&
+        generationStats?.sourceCount > 0 &&
+        !(generationStats.upstreamAvailableCount > 0);
+    if (isUpstreamOutage) {
+        const errorMessage = `所有订阅源均不可用（${generationStats.sourceCount} 个）`;
+        console.warn(`[MiSub Nodes] ${errorMessage}，返回 503 而不是空内容`);
+        if (
+            !url.searchParams.has('callback_token') &&
+            !shouldSkipLogging &&
+            config.enableAccessLog
+        ) {
+            logAccessError({
+                context,
+                env,
+                request,
+                userAgentHeader,
+                targetFormat,
+                token,
+                profileIdentifier,
+                profileId: currentProfile?.id,
+                subName,
+                domain,
+                errorMessage,
+            });
+        }
+        return new Response('MiSub: no nodes available, all upstream sources failed.', {
+            status: 503,
+            headers: {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store, no-cache',
+            },
+        });
+    }
 
     // [Support] External Subconverter Logic
     // 1. If 'nodes' format requested, return plain text nodes (DataSource for external converters)
@@ -1256,6 +1314,24 @@ export async function handleMisubRequest(context) {
         if (userInfoHeader) {
             nodeHeaders['Subscription-Userinfo'] = userInfoHeader;
             nodeHeaders['Profile-Update-Interval'] = String(config.UpdateInterval || 24);
+        }
+        if (
+            !url.searchParams.has('callback_token') &&
+            !shouldSkipLogging &&
+            config.enableAccessLog
+        ) {
+            logAccessSuccess({
+                context,
+                env,
+                request,
+                userAgentHeader,
+                targetFormat: 'nodes',
+                token,
+                profileIdentifier,
+                profileId: currentProfile?.id,
+                subName,
+                domain,
+            });
         }
         // [兼容性优化] 第三方转换后端对明文列表的支持通常比 Base64 更好。
         // 同时对于 Cloudflare 而言，明文输出更有利于其边缘节点的流式处理。
@@ -1336,6 +1412,24 @@ export async function handleMisubRequest(context) {
                     Object.entries(rendered.headers || {}).forEach(([key, value]) =>
                         responseHeaders.set(key, value)
                     );
+                    if (
+                        !url.searchParams.has('callback_token') &&
+                        !shouldSkipLogging &&
+                        config.enableAccessLog
+                    ) {
+                        logAccessSuccess({
+                            context,
+                            env,
+                            request,
+                            userAgentHeader,
+                            targetFormat: `external-local-${targetFormat}`,
+                            token,
+                            profileIdentifier,
+                            profileId: currentProfile?.id,
+                            subName,
+                            domain,
+                        });
+                    }
                     return new Response(rendered.content, { headers: responseHeaders });
                 }
             } catch (err) {
@@ -1362,25 +1456,33 @@ export async function handleMisubRequest(context) {
             subName,
         });
 
-        // [Access Log] Send notification for external redirection
+        // [Access Log] Send notification & record log for external redirection
         if (
             !url.searchParams.has('callback_token') &&
             !shouldSkipLogging &&
             config.enableAccessLog
         ) {
-            const clientIp =
-                request.headers.get('CF-Connecting-IP') ||
-                request.headers.get('X-Real-IP') ||
-                request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-                'N/A';
             context.waitUntil(
                 sendEnhancedTgNotification(
                     config,
                     '🛰️ <b>订阅被访问</b> (第三方转换)',
-                    clientIp,
-                    `<b>域名:</b> <code>${tgEscape(domain)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n${nodeCountText}\n${profileExpireText}`
+                    clientMeta.clientIp,
+                    `<b>域名:</b> <code>${tgEscape(domain)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n${nodeCountText}\n${profileExpireText}`,
+                    clientMeta.geoInfo
                 )
             );
+            logAccessSuccess({
+                context,
+                env,
+                request,
+                userAgentHeader,
+                targetFormat: `external-${targetFormat}`,
+                token,
+                profileIdentifier,
+                profileId: currentProfile?.id,
+                subName,
+                domain,
+            });
         }
 
         // [重要修复] 使用手动构建出的 302 响应，以确保头部是可变的 (Mutable)
@@ -1425,17 +1527,13 @@ export async function handleMisubRequest(context) {
         // [Deferred Logging] Log Success for Base64 (Direct Return)
         if (!url.searchParams.has('callback_token') && !shouldSkipLogging) {
             // 发送 Telegram 通知（独立于访问日志开关，只需配置 BotToken 和 ChatID）
-            const clientIp =
-                request.headers.get('CF-Connecting-IP') ||
-                request.headers.get('X-Real-IP') ||
-                request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-                'N/A';
             context.waitUntil(
                 sendEnhancedTgNotification(
                     config,
                     '🛰️ <b>订阅被访问</b>',
-                    clientIp,
-                    `<b>域名:</b> <code>${tgEscape(domain)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n${nodeCountText}\n${profileExpireText}`
+                    clientMeta.clientIp,
+                    `<b>域名:</b> <code>${tgEscape(domain)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n${nodeCountText}\n${profileExpireText}`,
+                    clientMeta.geoInfo
                 )
             );
 
@@ -1503,6 +1601,7 @@ export async function handleMisubRequest(context) {
             targetFormat === 'singbox' ||
             targetFormat === 'sing-box');
 
+    let builtinRenderError = null;
     if (shouldUseBuiltin) {
         try {
             const userInfoHeader = buildUserInfoHeaderFromSubscriptions(
@@ -1554,17 +1653,13 @@ export async function handleMisubRequest(context) {
             Object.entries(cacheHeaders).forEach(([key, value]) => responseHeaders.set(key, value));
 
             if (!url.searchParams.has('callback_token') && !shouldSkipLogging) {
-                const clientIp =
-                    request.headers.get('CF-Connecting-IP') ||
-                    request.headers.get('X-Real-IP') ||
-                    request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-                    'N/A';
                 context.waitUntil(
                     sendEnhancedTgNotification(
                         config,
                         '🛰️ <b>订阅被访问</b> (内置转换)',
-                        clientIp,
-                        `<b>域名:</b> <code>${tgEscape(domain)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n${nodeCountText}\n${profileExpireText}`
+                        clientMeta.clientIp,
+                        `<b>域名:</b> <code>${tgEscape(domain)}</code>\n<b>请求格式:</b> <code>${tgEscape(targetFormat)}</code>\n<b>客户端:</b> <code>${tgEscape(userAgentHeader)}</code>\n<b>订阅组:</b> <code>${tgEscape(subName)}</code>\n${nodeCountText}\n${profileExpireText}`,
+                        clientMeta.geoInfo
                     )
                 );
 
@@ -1586,6 +1681,7 @@ export async function handleMisubRequest(context) {
 
             return new Response(finalContent || '', { headers: responseHeaders });
         } catch (e) {
+            builtinRenderError = e;
             console.error(`[Builtin${targetFormat}] Generation failed:`, e);
         }
     }
@@ -1607,6 +1703,27 @@ export async function handleMisubRequest(context) {
     Object.entries(cacheHeaders).forEach(([key, value]) => {
         base64Headers[key] = value;
     });
+
+    // 内置转换失败后的 base64 兜底（或未走内置渲染的格式）：补齐访问日志
+    if (!url.searchParams.has('callback_token') && !shouldSkipLogging && config.enableAccessLog) {
+        const fallbackError = builtinRenderError
+            ? builtinRenderError.message || String(builtinRenderError)
+            : '';
+        logAccessSuccess({
+            context,
+            env,
+            request,
+            userAgentHeader,
+            targetFormat: fallbackError ? `base64-fallback-${targetFormat}` : 'base64',
+            token,
+            profileIdentifier,
+            profileId: currentProfile?.id,
+            subName,
+            domain,
+            statusOverride: fallbackError ? 'partial' : undefined,
+            errorMessage: fallbackError || undefined,
+        });
+    }
 
     return new Response(base64EncodeUtf8(combinedNodeList), { headers: base64Headers });
 }
